@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -149,6 +150,89 @@ def has_release(content, url):
     ) is not None
 
 
+def call_openrouter(key, messages, max_continuations=3):
+    """Call OpenRouter, continuing truncated replies and retrying transient errors.
+
+    Free models often stop with finish_reason="length" on large release notes.
+    Instead of failing the whole run, ask the model to continue exactly where
+    it stopped and concatenate the parts. Every attempt logs its
+    finish_reason so failures are diagnosable from the Actions log.
+    """
+    parts = []
+    conversation = list(messages)
+    for attempt in range(max_continuations + 1):
+        result = None
+        for retry in range(3):
+            try:
+                result = request_json(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    {"Authorization": f"Bearer {key}"},
+                    "POST",
+                    {
+                        "model": "openrouter/free",
+                        "messages": conversation,
+                        "temperature": 0.2,
+                        "max_tokens": 32768,
+                    },
+                    service="OpenRouter",
+                )
+                break
+            except APIError as error:
+                if error.status not in (408, 409, 425, 429, 500, 502, 503, 504) or retry == 2:
+                    raise
+                wait = 5 * (3 ** retry)
+                print(
+                    f"::warning::OpenRouter HTTP {error.status}; "
+                    f"retrying in {wait}s (attempt {retry + 1}/3).",
+                    file=sys.stderr,
+                )
+                time.sleep(wait)
+        if not isinstance(result, dict):
+            raise ValueError("OpenRouter response must be a JSON object.")
+        choices = result.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("OpenRouter response is missing a valid choices entry.")
+        choice = choices[0]
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise ValueError("OpenRouter response is missing the message object.")
+        if message.get("refusal"):
+            raise ValueError("OpenRouter refused the request; no PR created.")
+        finish_reason = choice.get("finish_reason")
+        content = message.get("content")
+        usage = result.get("usage") or {}
+        print(
+            f"OpenRouter attempt {attempt + 1}: finish_reason={finish_reason!r}, "
+            f"content_chars={len(content) if isinstance(content, str) else 0}, "
+            f"completion_tokens={usage.get('completion_tokens')}",
+            file=sys.stderr,
+        )
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("OpenRouter response has missing or empty message content.")
+        parts.append(content)
+        if finish_reason == "stop":
+            return "".join(parts)
+        if finish_reason != "length":
+            raise ValueError(
+                f"OpenRouter did not finish normally (finish_reason={finish_reason!r}); "
+                "no PR created."
+            )
+        if attempt == max_continuations:
+            raise ValueError(
+                "OpenRouter output still truncated (finish_reason='length') after "
+                f"{max_continuations} continuations; no PR created. "
+                "Consider a model with a larger output limit."
+            )
+        conversation = conversation + [
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": (
+                "Your previous reply was cut off. Continue the Markdown document "
+                "exactly where it stopped. Do not repeat any earlier text, do not "
+                "add a preamble, and finish all remaining sections."
+            )},
+        ]
+
+
 def generate(release, guidelines, changelog=None):
     body = release.get("body") or ""
     if not body.strip():
@@ -185,46 +269,19 @@ def generate(release, guidelines, changelog=None):
         "Mark the status as AI 草稿，待人工審閱, never Production Ready. "
         "Do not wrap the whole response in a code fence.\n\nGUIDELINES:\n" + guidelines
     )
-    result = request_json(
-        "https://openrouter.ai/api/v1/chat/completions",
-        {"Authorization": f"Bearer {key}"},
-        "POST",
-        {
-            "model": "openrouter/free",
-            "messages": [
-                {"role": "system", "content": instruction},
-                {"role": "user", "content": json.dumps({
-                    "tag": release["tag_name"],
-                    "url": release["html_url"],
-                    "version_date": release_date(release["tag_name"]),
-                    "body": body,
-                    "changelog_status": changelog_status,
-                    "changelog_source_url": changelog.get("source_url"),
-                    "changelog": changelog.get("content", ""),
-                }, ensure_ascii=False)},
-            ],
-            "temperature": 0.2,
-            "max_tokens": 32768,
-        },
-        service="OpenRouter",
-    )
-    if not isinstance(result, dict):
-        raise ValueError("OpenRouter response must be a JSON object.")
-    choices = result.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ValueError("OpenRouter response is missing a valid choices entry.")
-    choice = choices[0]
-    message = choice.get("message")
-    if not isinstance(message, dict):
-        raise ValueError("OpenRouter response is missing the message object.")
-    refusal = message.get("refusal")
-    if refusal:
-        raise ValueError("OpenRouter refused the request; no PR created.")
-    if choice.get("finish_reason") != "stop":
-        raise ValueError("OpenRouter did not finish normally; no PR created.")
-    content = message.get("content")
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("OpenRouter response has missing or empty message content.")
+    messages = [
+        {"role": "system", "content": instruction},
+        {"role": "user", "content": json.dumps({
+            "tag": release["tag_name"],
+            "url": release["html_url"],
+            "version_date": release_date(release["tag_name"]),
+            "body": body,
+            "changelog_status": changelog_status,
+            "changelog_source_url": changelog.get("source_url"),
+            "changelog": changelog.get("content", ""),
+        }, ensure_ascii=False)},
+    ]
+    content = call_openrouter(key, messages)
     text = content.strip()
     validate_notes(text, release, changelog)
     warning = (

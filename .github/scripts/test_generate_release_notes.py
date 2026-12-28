@@ -273,6 +273,46 @@ class ReleaseNotesTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     notes.generate(RELEASE, "guidelines")
 
+
+    @patch.object(notes, "request_json")
+    def test_truncated_output_is_continued_and_joined(self, request):
+        head, tail = TEXT[:120], TEXT[120:]
+        request.side_effect = [
+            {"choices": [{"finish_reason": "length",
+                          "message": {"content": head}}]},
+            {"choices": [{"finish_reason": "stop",
+                          "message": {"content": tail}}]},
+        ]
+        result = notes.generate(RELEASE, "guidelines")
+        self.assertIn("AI 草稿，待人工審閱", result)
+        self.assertEqual(request.call_count, 2)
+        second_payload = request.call_args_list[1].args[3]
+        roles = [m["role"] for m in second_payload["messages"]]
+        self.assertEqual(roles, ["system", "user", "assistant", "user"])
+        self.assertEqual(second_payload["messages"][2]["content"], head)
+
+    @patch.object(notes, "request_json")
+    def test_persistent_truncation_fails_with_finish_reason(self, request):
+        request.return_value = {"choices": [{
+            "finish_reason": "length", "message": {"content": TEXT[:50]},
+        }]}
+        with self.assertRaisesRegex(ValueError, "finish_reason='length'"):
+            notes.generate(RELEASE, "guidelines")
+        self.assertEqual(request.call_count, 4)
+
+    @patch.object(notes.time, "sleep")
+    @patch.object(notes, "request_json")
+    def test_transient_http_error_is_retried(self, request, sleep):
+        request.side_effect = [
+            notes.APIError("OpenRouter", 429),
+            {"choices": [{"finish_reason": "stop",
+                          "message": {"content": TEXT}}]},
+        ]
+        result = notes.generate(RELEASE, "guidelines")
+        self.assertIn("AI 草稿，待人工審閱", result)
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once()
+
     @patch.object(notes.urllib.request, "urlopen")
     def test_request_json_sends_authorization_and_json_body(self, urlopen):
         expected = {"choices": [{"message": {"content": TEXT}}]}
